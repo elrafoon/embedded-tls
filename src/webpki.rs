@@ -26,6 +26,10 @@ use pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm, Unix
 
 mod algorithms;
 
+/// The longest hostname the verifier takes: a DNS name has at most 253 characters (RFC 1035,
+/// section 2.3.4, without the trailing dot), and an IP address fewer.
+const MAX_HOSTNAME_LEN: usize = 253;
+
 /// Verifies the server's certificate chain with rustls-webpki.
 ///
 /// Signatures are checked through embassy-crypto, for the algorithms that the `p256`,
@@ -43,7 +47,7 @@ where
     CipherSuite: TlsCipherSuite,
 {
     ca: Certificate<&'a [u8]>,
-    host: Option<heapless::String<64>>,
+    host: Option<heapless::String<MAX_HOSTNAME_LEN>>,
     certificate_transcript: Option<CipherSuite::Hash>,
     certificate: Option<heapless::Vec<u8, CERT_SIZE>>,
     _clock: PhantomData<Clock>,
@@ -388,6 +392,27 @@ mod cert_verifier_tests {
         let mut verifier = CertVerifier::<Aes128GcmSha256, Clock, 4096>::new(Certificate::X509(ca));
         verifier.set_hostname_verification("localhost")?;
         verifier.verify_certificate(&embassy_crypto::Sha256::new(), parse(&message))
+    }
+
+    #[test]
+    fn a_server_name_of_253_characters_is_taken_and_254_refused() {
+        let labels = |last: usize| {
+            [
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(last),
+            ]
+            .join(".")
+        };
+        let ca = der!("ca-cert");
+        let mut verifier = Verifier::new(Certificate::X509(&ca));
+        assert_eq!(labels(61).len(), 253);
+        assert_matches!(verifier.set_hostname_verification(&labels(61)), Ok(()));
+        assert_matches!(
+            verifier.set_hostname_verification(&labels(62)),
+            Err(TlsError::InvalidCertificate)
+        );
     }
 
     #[test]
