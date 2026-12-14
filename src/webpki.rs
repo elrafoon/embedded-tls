@@ -24,6 +24,9 @@ use core::time::Duration;
 use defmt::Debug2Format;
 use pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm, UnixTime};
 
+/// The types of a trust anchor list, for [`CertVerifier::from_trust_anchors`].
+pub use pki_types::{Der, TrustAnchor};
+
 mod algorithms;
 
 /// Verifies the server's certificate chain with rustls-webpki.
@@ -37,12 +40,15 @@ mod algorithms;
 /// `CertificateVerify` signature, so `CERT_SIZE` must hold that certificate. The intermediates
 /// are not copied. A larger certificate fails with [`TlsError::OutOfMemory`] after the chain
 /// has been verified. The README shows how to measure the server's certificate.
+///
+/// Trusted root can be provided by the CA certificate `ca` and/or by `trust_anchors` slice
 pub struct CertVerifier<'a, CipherSuite, Clock, const CERT_SIZE: usize>
 where
     Clock: TlsClock,
     CipherSuite: TlsCipherSuite,
 {
-    ca: Certificate<&'a [u8]>,
+    ca: Option<Certificate<&'a [u8]>>,
+    trust_anchors: &'a [TrustAnchor<'a>],
     host: Option<heapless::String<64>>,
     certificate_transcript: Option<CipherSuite::Hash>,
     certificate: Option<heapless::Vec<u8, CERT_SIZE>>,
@@ -54,14 +60,34 @@ where
     Clock: TlsClock,
     CipherSuite: TlsCipherSuite,
 {
+    /// verify just against one certificate `ca`
     #[must_use]
     pub fn new(ca: Certificate<&'a [u8]>) -> Self {
         Self {
-            ca,
+            ca: Some(ca),
+            ..Self::from_trust_anchors(&[])
+        }
+    }
+
+    /// verify against a slice of `TrustAnchor`
+    #[must_use]
+    pub fn from_trust_anchors(trust_anchors: &'a [TrustAnchor<'a>]) -> Self {
+        Self {
+            ca: None,
+            trust_anchors,
             host: None,
             certificate_transcript: None,
             certificate: None,
             _clock: PhantomData,
+        }
+    }
+
+    /// add trusted `trust_anchors` to the verifier
+    #[must_use]
+    pub fn with_trust_anchors(self, trust_anchors: &'a [TrustAnchor<'a>]) -> Self {
+        Self {
+            trust_anchors,
+            ..self
         }
     }
 }
@@ -96,7 +122,7 @@ where
             warn!("No time provided, so the certificate dates are not checked");
             latest_not_before(&cert)?
         };
-        verify_certificate(host, &self.ca, &cert, now)?;
+        verify_certificate(host, self.ca.as_ref(), self.trust_anchors, &cert, now)?;
         // Copied in place, so no second copy of `CERT_SIZE` bytes sits on the stack.
         let certificate = self.certificate.insert(heapless::Vec::new());
         certificate
@@ -234,18 +260,44 @@ fn verify_signature(
     .map_err(|e| refused(&e, TlsError::InvalidSignature))
 }
 
+trait EitherResult {
+    /// Pick the most useful verification result from the two
+    ///
+    /// Pick success if either check accepted it.
+    /// When both checks refused it, a chain that reached a trusted root and failed there says more than one
+    /// that reached none, so that refusal is the one returned
+    fn either_result(self) -> Result<(), webpki::Error>;
+}
+
+impl EitherResult for (Result<(), webpki::Error>, Result<(), webpki::Error>) {
+    fn either_result(self) -> Result<(), webpki::Error> {
+        let (first, second) = self;
+        match (first, second) {
+            (Ok(()), _) | (_, Ok(())) => Ok(()),
+            (Err(webpki::Error::UnknownIssuer), second) => second,
+            (first, _) => first,
+        }
+    }
+}
+
 fn verify_certificate(
     host: &str,
-    ca: &Certificate<&[u8]>,
+    ca: Option<&Certificate<&[u8]>>,
+    trust_anchors: &[TrustAnchor<'_>],
     certificate: &ServerCertificate,
     now: u64,
 ) -> Result<(), TlsError> {
-    let Certificate::X509(ca) = ca else {
-        return Err(TlsError::DecodeError);
+    let ca = match ca {
+        Some(Certificate::X509(ca)) => Some(CertificateDer::from(*ca)),
+        Some(_) => return Err(TlsError::DecodeError),
+        None => None,
     };
-    let ca = CertificateDer::from(*ca);
-    let anchor =
-        webpki::anchor_from_trusted_cert(&ca).map_err(|e| refused(&e, TlsError::DecodeError))?;
+    // A CA certificate that cannot be used fails, even when the list would verify the chain.
+    let anchor = ca
+        .as_ref()
+        .map(webpki::anchor_from_trusted_cert)
+        .transpose()
+        .map_err(|e| refused(&e, TlsError::DecodeError))?;
 
     let leaf = end_entity(certificate)?;
     let mut intermediates = heapless::Vec::<CertificateDer<'_>, MAX_CERTIFICATE_ENTRIES>::new();
@@ -260,16 +312,27 @@ fn verify_certificate(
 
     let cert =
         webpki::EndEntityCert::try_from(&leaf).map_err(|e| refused(&e, TlsError::DecodeError))?;
-    cert.verify_for_usage(
-        algorithms::ALL,
-        core::slice::from_ref(&anchor),
-        &intermediates,
-        UnixTime::since_unix_epoch(Duration::from_secs(now)),
-        webpki::KeyUsage::server_auth(),
-        None,
-        None,
-    )
-    .map_err(|e| refused(&e, TlsError::InvalidCertificate))?;
+    let verify = |anchors: &[TrustAnchor<'_>]| -> Result<(), webpki::Error> {
+        cert.verify_for_usage(
+            algorithms::ALL,
+            anchors,
+            &intermediates,
+            UnixTime::since_unix_epoch(Duration::from_secs(now)),
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map(|_| ())
+    };
+    // The CA certificate first, then the list.
+    let mut result = Err(webpki::Error::UnknownIssuer);
+    if let Some(anchor) = &anchor {
+        result = verify(core::slice::from_ref(anchor));
+    }
+    if result.is_err() && !trust_anchors.is_empty() {
+        result = (result, verify(trust_anchors)).either_result();
+    }
+    result.map_err(|e| refused(&e, TlsError::InvalidCertificate))?;
 
     let name = ServerName::try_from(host).map_err(|_| TlsError::InvalidCertificate)?;
     cert.verify_is_valid_for_subject_name(&name)
@@ -388,6 +451,64 @@ mod cert_verifier_tests {
         let mut verifier = CertVerifier::<Aes128GcmSha256, Clock, 4096>::new(Certificate::X509(ca));
         verifier.set_hostname_verification("localhost")?;
         verifier.verify_certificate(&embassy_crypto::Sha256::new(), parse(&message))
+    }
+
+    /// Runs `chain` through `verifier` for localhost.
+    fn verify_with(mut verifier: Verifier<'_>, chain: &[&[u8]]) -> Result<(), TlsError> {
+        let message = message(chain);
+        verifier.set_hostname_verification("localhost")?;
+        verifier.verify_certificate(&embassy_crypto::Sha256::new(), parse(&message))
+    }
+
+    /// The trust anchor of a root certificate.
+    fn anchor<'a>(certificate: &'a CertificateDer<'a>) -> TrustAnchor<'a> {
+        webpki::anchor_from_trusted_cert(certificate).unwrap()
+    }
+
+    #[test]
+    fn a_refusal_that_reached_a_trusted_root_is_reported_over_one_that_did_not() {
+        use webpki::Error::{CertExpired, UnknownIssuer};
+        let expired = || {
+            Err(CertExpired {
+                time: UnixTime::since_unix_epoch(Duration::from_secs(2)),
+                not_after: UnixTime::since_unix_epoch(Duration::from_secs(1)),
+            })
+        };
+        assert_matches!((Err(UnknownIssuer), Ok(())).either_result(), Ok(()));
+        assert_matches!((expired(), Ok(())).either_result(), Ok(()));
+        assert_matches!(
+            (Err(UnknownIssuer), expired()).either_result(),
+            Err(CertExpired { .. })
+        );
+        assert_matches!(
+            (expired(), Err(UnknownIssuer)).either_result(),
+            Err(CertExpired { .. })
+        );
+        assert_matches!(
+            (Err(UnknownIssuer), Err(UnknownIssuer)).either_result(),
+            Err(UnknownIssuer)
+        );
+    }
+
+    #[test]
+    fn no_trust_anchors_and_no_ca_certificate_refuse_every_chain() {
+        assert_matches!(
+            verify_with(Verifier::from_trust_anchors(&[]), &[&der!("server-cert")]),
+            Err(TlsError::InvalidCertificate)
+        );
+    }
+
+    #[test]
+    fn a_ca_certificate_that_cannot_be_parsed_fails_even_when_the_list_has_the_root() {
+        let ca = der!("ca-cert");
+        let ca = CertificateDer::from(&ca[..]);
+        let anchors = [anchor(&ca)];
+        let verifier = Verifier::new(Certificate::X509(&[0x30, 0x03, 0x02, 0x01, 0x01]))
+            .with_trust_anchors(&anchors);
+        assert_matches!(
+            verify_with(verifier, &[&der!("server-cert")]),
+            Err(TlsError::DecodeError)
+        );
     }
 
     #[test]
@@ -578,6 +699,63 @@ mod cert_verifier_tests {
                     signature: &signature,
                 }),
                 Ok(())
+            );
+        }
+
+        #[test]
+        fn chain_to_one_of_the_trust_anchors_is_accepted() {
+            let (ca, other) = (der!("ca-cert"), der!("other-root-cert"));
+            let (ca, other) = (
+                CertificateDer::from(&ca[..]),
+                CertificateDer::from(&other[..]),
+            );
+            let anchors = [anchor(&other), anchor(&ca)];
+            let chain = [&der!("im-server-cert")[..], &der!("im-cert")];
+            assert_matches!(
+                verify_with(Verifier::from_trust_anchors(&anchors), &chain),
+                Ok(())
+            );
+        }
+
+        #[test]
+        fn chain_to_none_of_the_trust_anchors_is_rejected() {
+            let other = der!("other-root-cert");
+            let other = CertificateDer::from(&other[..]);
+            let anchors = [anchor(&other)];
+            let chain = [&der!("im-server-cert")[..], &der!("im-cert")];
+            assert_matches!(
+                verify_with(Verifier::from_trust_anchors(&anchors), &chain),
+                Err(TlsError::InvalidCertificate)
+            );
+        }
+
+        #[test]
+        fn trust_anchors_are_trusted_as_well_as_the_ca_certificate() {
+            let (ca, other) = (der!("ca-cert"), der!("other-root-cert"));
+            let (ca_der, other_der) = (
+                CertificateDer::from(&ca[..]),
+                CertificateDer::from(&other[..]),
+            );
+            let chain = [&der!("im-server-cert")[..], &der!("im-cert")];
+            // The chain ends at the list's root.
+            let anchors = [anchor(&ca_der)];
+            let verifier = Verifier::new(Certificate::X509(&other)).with_trust_anchors(&anchors);
+            assert_matches!(verify_with(verifier, &chain), Ok(()));
+            // The chain ends at the CA certificate.
+            let anchors = [anchor(&other_der)];
+            let verifier = Verifier::new(Certificate::X509(&ca)).with_trust_anchors(&anchors);
+            assert_matches!(verify_with(verifier, &chain), Ok(()));
+        }
+
+        #[test]
+        fn expired_server_cert_is_rejected_by_the_trust_anchors_too() {
+            let (ca, other) = (der!("ca-cert"), der!("other-root-cert"));
+            let ca = CertificateDer::from(&ca[..]);
+            let anchors = [anchor(&ca)];
+            let verifier = Verifier::new(Certificate::X509(&other)).with_trust_anchors(&anchors);
+            assert_matches!(
+                verify_with(verifier, &[&der!("expired-server-cert")]),
+                Err(TlsError::InvalidCertificate)
             );
         }
 

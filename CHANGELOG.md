@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- The `webpki` verifier trusts a list of trust anchors as well as, or instead of, a CA certificate: `CertVerifier::from_trust_anchors` and `CertVerifier::with_trust_anchors`. `webpki` re-exports `TrustAnchor` and `Der`.
 - Added `TlsConnection::export_keying_material` behind the `exporter` feature, the TLS 1.3 exporter (RFC 8446 section 7.5), asynch only, for protocols that derive keys from the session such as NTS (RFC 8915).
 - Update rsa dependency to 0.10.0
 - Fix the client accepting a server `Finished` without server authentication (#215). The client now requires a verified `Certificate` and `CertificateVerify`, in that order, or a pre-shared key it offered.

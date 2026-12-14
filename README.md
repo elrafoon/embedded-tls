@@ -22,7 +22,7 @@ Only supports writing/receiving one frame at a time, hence using a frame buffer 
 
 ## Verifying the server
 
-Pass a certificate verifier to `TlsContext::new`. `webpki::CertVerifier`, with the `webpki` feature, checks the server's chain against one trusted root with rustls-webpki. It works without `std`. The `p256`, `p384`, `ed25519` and `rsa` features choose the signatures it can check, and the client offers only those. `pki::CertVerifier`, with the `rustpki` feature, is a verifier written for this crate on `RustCrypto`. It accepts only a server certificate the trusted root signed directly. `InsecureNoVerify` skips verification, and is safe only when a pre-shared key authenticates the server.
+Pass a certificate verifier to `TlsContext::new`. `webpki::CertVerifier`, with the `webpki` feature, checks the server's chain with rustls-webpki against a trusted CA certificate, a list of trust anchors, or both. It works without `std`. The `p256`, `p384`, `ed25519` and `rsa` features choose the signatures it can check, and the client offers only those. `pki::CertVerifier`, with the `rustpki` feature, is a verifier written for this crate on `RustCrypto`. It accepts only a server certificate the trusted root signed directly. `InsecureNoVerify` skips verification, and is safe only when a pre-shared key authenticates the server.
 
 ```rust,ignore
 use embedded_tls::webpki::CertVerifier;
@@ -33,6 +33,15 @@ let verifier: CertVerifier<Aes128GcmSha256, SystemTime, 2048> =
     CertVerifier::new(Certificate::X509(ROOT));
 tls.open(TlsContext::new(&config, verifier)).await?;
 ```
+
+To trust a list of roots, such as Mozilla's from the `webpki-roots` crate, pass their trust anchors. A trust anchor is a root's subject and public key, which takes less space than its certificate. `with_trust_anchors` adds a list to a verifier made with `new`, which checks the CA certificate first.
+
+```rust,ignore
+let verifier: CertVerifier<Aes128GcmSha256, SystemTime, 2048> =
+    CertVerifier::from_trust_anchors(webpki_roots::TLS_SERVER_ROOTS);
+```
+
+Mozilla's list takes about 50 KB of flash. A device that connects only to known servers can pass just the roots their chains end at.
 
 `with_server_name` sets the name the certificate must match, a DNS name or an IP address. Without one, `webpki::CertVerifier` refuses the certificate with `TlsError::MissingServerName`. For an IP address, the client sends no SNI, as RFC 6066 requires. `pki::CertVerifier` matches DNS names only.
 
